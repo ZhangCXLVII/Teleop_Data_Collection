@@ -56,6 +56,78 @@ try:
 except ImportError:
     HAS_CV2 = False
 
+try:
+    import av
+    HAS_AV = True
+except ImportError:
+    HAS_AV = False
+
+
+EXTERNAL_VIDEO_MANIFEST_ATTRIBUTE = "external_video_manifest_json"
+
+
+class ExternalVideoFrames:
+    """Small sequence adapter that decodes an external MP4 one frame at a time."""
+
+    def __init__(self, path, frame_count):
+        if not HAS_AV:
+            raise RuntimeError(
+                "此 HDF5 使用外部 AV1 视频，请在当前环境安装 PyAV: pip install av"
+            )
+        self.path = Path(path)
+        self.frame_count = int(frame_count)
+        if not self.path.is_file():
+            raise FileNotFoundError(f"外部视频不存在: {self.path}")
+        self._container = None
+        self._decoder = None
+        self._next_index = 0
+        self._cached_index = None
+        self._cached_frame = None
+        self._reset()
+
+    def __len__(self):
+        return self.frame_count
+
+    def _reset(self):
+        self.close()
+        self._container = av.open(str(self.path), mode="r")
+        stream = self._container.streams.video[0]
+        self._decoder = self._container.decode(stream)
+        self._next_index = 0
+        self._cached_index = None
+        self._cached_frame = None
+
+    def __getitem__(self, index):
+        if index < 0:
+            index += self.frame_count
+        if index < 0 or index >= self.frame_count:
+            raise IndexError(index)
+        if index == self._cached_index:
+            return self._cached_frame
+        if index < self._next_index:
+            self._reset()
+        try:
+            while self._next_index <= index:
+                frame = next(self._decoder)
+                decoded = frame.to_ndarray(format="rgb24")
+                self._cached_index = self._next_index
+                self._cached_frame = decoded
+                self._next_index += 1
+        except StopIteration as exc:
+            raise IndexError(
+                f"视频 {self.path} 在第 {index} 帧前提前结束"
+            ) from exc
+        return self._cached_frame
+
+    def close(self):
+        if self._container is not None:
+            self._container.close()
+        self._container = None
+        self._decoder = None
+
+    def __del__(self):
+        self.close()
+
 
 def detect_hdf5_format(f):
     """
@@ -357,7 +429,7 @@ def visualize_act_format(f, verbose=False):
     return left_arm_data, right_arm_data, camera_data, tactile_data, max_frames
 
 
-def visualize_openpi_format(f, verbose=False):
+def visualize_openpi_format(f, hdf5_path, verbose=False):
     """处理OpenPI格式的HDF5文件"""
     if verbose:
         debug_print("OPENPI_FORMAT", "检测到OpenPI格式数据", "DEBUG")
@@ -395,10 +467,27 @@ def visualize_openpi_format(f, verbose=False):
         if 'images' in obs_group:
             img_group = obs_group['images']
             for img_key in img_group.keys():
-                # 只添加非空的图像数据集
-                if len(img_group[img_key]) > 0:
-                    camera_data[img_key] = img_group[img_key]
-                    max_frames = max(max_frames, len(img_group[img_key]))
+                item = img_group[img_key]
+                # 时间戳等一维数组不是图像，不要错误地当作相机流。
+                if (
+                    isinstance(item, h5py.Dataset)
+                    and len(item) > 0
+                    and (item.ndim >= 3 or item.dtype.kind in ('S', 'O'))
+                ):
+                    camera_data[img_key] = item
+                    max_frames = max(max_frames, len(item))
+
+            # AV1 转换格式把视频清单放在 images group 的属性中。视频
+            # 相对路径以当前 HDF5 所在目录为基准。
+            if EXTERNAL_VIDEO_MANIFEST_ATTRIBUTE in img_group.attrs:
+                manifest = json.loads(
+                    img_group.attrs[EXTERNAL_VIDEO_MANIFEST_ATTRIBUTE]
+                )
+                for stream_name, info in manifest.get('streams', {}).items():
+                    video_path = Path(hdf5_path).resolve().parent / info['path']
+                    source = ExternalVideoFrames(video_path, info['frame_count'])
+                    camera_data[stream_name] = source
+                    max_frames = max(max_frames, len(source))
     
     # 处理action
     if 'action' in f and len(f['action']) > 0:
@@ -611,7 +700,9 @@ def visualize_hdf5_with_rerun(hdf5_path, verbose=False):
                                 log_timeseries_data(f"tactile/{tactile_name}", tactile_dataset, frame_idx)
         
         elif data_format == 'openpi':
-            robot_data, camera_data, max_frames = visualize_openpi_format(f, verbose)
+            robot_data, camera_data, max_frames = visualize_openpi_format(
+                f, hdf5_path, verbose
+            )
             
             if max_frames == 0:
                 debug_print("VISUALIZE", f"文件 {hdf5_path} 中没有找到有效数据", "WARNING")
