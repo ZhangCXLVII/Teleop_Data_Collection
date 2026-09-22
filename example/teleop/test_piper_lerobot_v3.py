@@ -9,12 +9,33 @@ import tempfile
 
 import numpy as np
 
-from piper_master_slave_collect import dataset_features, relative_eef_action
+from piper_master_slave_collect import (
+    PiperCanonicalKinematics,
+    dataset_features,
+    relative_eef_action,
+    validate_canonical_eef_pair,
+)
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
 
 def main() -> None:
     os.environ.setdefault("HF_HOME", "/tmp/hf_piper_lerobot_v3_test")
+    fk = PiperCanonicalKinematics()
+    zero_pose = fk.pose(np.zeros(6, dtype=np.float32))
+    assert zero_pose.shape == (6,)
+    zero_action = relative_eef_action(zero_pose, zero_pose, 0.0)
+    validate_canonical_eef_pair(np.zeros(6), np.zeros(6), zero_action)
+    inconsistent_action = zero_action.copy()
+    inconsistent_action[2] = 0.09
+    try:
+        validate_canonical_eef_pair(
+            np.zeros(6), np.zeros(6), inconsistent_action
+        )
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("EEF consistency guard accepted a known frame mismatch")
+
     with tempfile.TemporaryDirectory(prefix="piper_v3_test_", dir="/tmp") as tmp:
         # LeRobot intentionally refuses to create over an existing directory.
         root = Path(tmp) / "dataset"
@@ -44,6 +65,7 @@ def main() -> None:
                     {
                         "observation.state": state,
                         "observation.eef_pose": pose,
+                        "observation.eef_pose_sdk": pose,
                         "observation.leader_state": state,
                         "observation.leader_eef_pose": pose,
                         "action": relative_eef_action(pose, pose, float(state[6])),

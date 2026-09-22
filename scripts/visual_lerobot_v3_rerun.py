@@ -177,6 +177,11 @@ def load_episode_data(
         dtype = np.float64 if name in vector_columns or name == "timestamp" else np.int64
         data[name] = np.asarray(values, dtype=dtype)
 
+    optional_vector_columns = ("observation.eef_pose_sdk",)
+    for name in optional_vector_columns:
+        if name in table.column_names:
+            data[name] = np.asarray(table[name].to_pylist(), dtype=np.float64)
+
     order = np.argsort(data["frame_index"], kind="stable")
     data = {name: values[order] for name, values in data.items()}
     expected = int(episode["length"])
@@ -322,6 +327,13 @@ def visualize(
         log_vector(rr, "robot/follower/state", follower_state, FOLLOWER_STATE_NAMES)
         log_vector(rr, "robot/leader/state", leader_state, FOLLOWER_STATE_NAMES)
         log_vector(rr, "robot/follower/eef", follower_pose, EEF_NAMES)
+        if "observation.eef_pose_sdk" in data:
+            log_vector(
+                rr,
+                "robot/follower/eef_sdk_diagnostic",
+                data["observation.eef_pose_sdk"][row],
+                EEF_NAMES,
+            )
         log_vector(rr, "robot/leader/eef", leader_pose, EEF_NAMES)
         log_vector(rr, "robot/action/eef_delta", data["action"][row], DELTA_ACTION_NAMES)
         log_vector(

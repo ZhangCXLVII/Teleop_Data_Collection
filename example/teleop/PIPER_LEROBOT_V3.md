@@ -14,6 +14,24 @@ python example/teleop/piper_master_slave_collect.py
 `spd-say` 正常。随后每条数据开始时播报 `Start recording episode N`，结束时
 播报 `End recording episode N. Now reset environment`。加 `--no-voice` 可关闭播报。
 
+## 录制过程键盘控制
+
+开始自动循环后，在运行采集程序的同一个终端中使用方向键：
+
+- 录制阶段按 `←`：丢弃当前 attempt 的数值缓存和两路临时视频，立即进入
+  reset。成功 episode 编号不会增加；例如丢弃 episode 31，reset 后仍会播报
+  `Start recording episode 31`。
+- 录制阶段按 `→`：把目前已经录到的帧保存为成功 episode，立即结束录制并
+  进入 reset，因此允许每条 episode 长度不同。
+- reset 阶段按 `→`：跳过剩余 reset 时间，立即开始下一条。
+- reset 阶段按 `←`：忽略。
+- 最后一条录制时按 `→`：保存当前帧，播报
+  `End recording episode N. Collection complete` 后直接退出，不再等待 reset。
+- `Ctrl-C`：丢弃正在录制的半条，封口已成功保存的数据并退出。
+
+方向键使用终端 cbreak 模式，不依赖桌面环境。程序会抑制按键自动连发，避免
+一次 `→` 同时结束录制并跳过 reset。请轻按一次，不要长按。
+
 常用参数示例：
 
 ```bash
@@ -63,13 +81,21 @@ save/pick_and_place_rope_lerobot_v3/
 主要字段：
 
 - `observation.state`：从臂 6 关节角和夹爪宽度。
-- `observation.eef_pose`：从臂末端绝对位姿，`xyz+rpy`。
+- `observation.eef_pose`：从臂关节通过 pyAgxArm 中与官方当前 DH 参数一致的
+  Piper MDH FK 得到的末端绝对位姿，`xyz+rpy`；这是训练使用的统一坐标系。
+- `observation.eef_pose_sdk`：从臂控制器原始 flange pose，只用于诊断，
+  不参与 `action` 计算。
 - `observation.leader_state`：主臂原始 6 关节目标和夹爪宽度。
-- `observation.leader_eef_pose`：由主臂关节和 URDF 正运动学得到的绝对末端位姿。
+- `observation.leader_eef_pose`：主臂关节通过与从臂完全相同的 pyAgxArm
+  Piper MDH FK 得到的绝对末端位姿。
 - `action`：从臂当前 EEF 到主臂目标 EEF 的 `delta xyz + delta rotvec + 主臂夹爪宽度`。
 - `action.joint_absolute`：未经变换的主臂绝对关节 action，便于以后重新定义训练 action。
 
 本采集格式不保存深度。视频用 AV1 编码，文件大小会远小于把逐帧 RGB 数组直接塞进 HDF5；最终体积仍会随画面运动量、帧率和分辨率变化。
+
+采集器还会做 EEF 一致性保护：若主从六个关节最大差值不超过 `0.05 rad`，
+但统一 FK 算出的平移差超过 `0.08 m` 或旋转差超过 `0.50 rad`，则立即停止，
+不会保存这条坐标系明显不一致的数据。这个检查不会裁剪或重写 action。
 
 无硬件写盘测试：
 

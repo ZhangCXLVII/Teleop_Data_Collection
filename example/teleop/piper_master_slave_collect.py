@@ -8,9 +8,10 @@ recording; depth is intentionally not enabled.
 
 Dataset semantics (all SI units):
   observation.state             follower joints[6] + gripper width
-  observation.eef_pose          follower flange xyz + roll/pitch/yaw
+  observation.eef_pose          follower official-MDH FK xyz + roll/pitch/yaw
+  observation.eef_pose_sdk      raw follower controller flange feedback (diagnostic)
   observation.leader_state      leader joints[6] + gripper width
-  observation.leader_eef_pose   leader FK xyz + roll/pitch/yaw
+  observation.leader_eef_pose   leader official-MDH FK xyz + roll/pitch/yaw
   action                        follower-to-leader EEF delta
                                 [dx,dy,dz, rotation-vector xyz, gripper width]
   action.joint_absolute         unmodified leader joint/gripper command
@@ -23,31 +24,167 @@ stored in one Parquet file and one MP4 per camera (not one video per episode).
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 from datetime import datetime
 import json
+import os
+import select
 import shutil
 import struct
 import subprocess
 import sys
+import termios
 import threading
 import time
+import tty
 from pathlib import Path
 
 import can
 import numpy as np
 import pyrealsense2 as rs
 from pyAgxArm import AgxArmFactory, ArmModel, PiperFW, create_agx_arm_config
+from pyAgxArm.utiles.mdh_kinematics import fk_from_mdh, get_mdh
 
 
 PIPER_LEADER_CONTROL_IDS = {0x151, 0x155, 0x156, 0x157, 0x159}
 JOINT_FRAME_SLICES = {0x155: slice(0, 2), 0x156: slice(2, 4), 0x157: slice(4, 6)}
 MILLI_DEG_TO_RAD = np.pi / 180_000.0
 DEFAULT_WRIST_CAMERA_SERIAL = "260722303168"
-DEFAULT_URDF = (
-    Path(__file__).resolve().parents[2]
-    / "third_party/agilex-arm-gravity-compensation/piper_description/urdf/"
-    "piper_no_gripper_description.urdf"
-)
+KEY_LEFT = "left"
+KEY_RIGHT = "right"
+EEF_SANITY_JOINT_DIFF_RAD = 0.05
+EEF_SANITY_TRANSLATION_M = 0.08
+EEF_SANITY_ROTATION_RAD = 0.50
+
+
+@dataclass
+class CollectionProgress:
+    """Track saved episodes separately from discarded recording attempts."""
+
+    target_episodes: int
+    completed_episodes: int = 0
+    discarded_attempts: int = 0
+    early_finished_episodes: int = 0
+    skipped_resets: int = 0
+
+    @property
+    def human_episode_number(self) -> int:
+        return self.completed_episodes + 1
+
+    @property
+    def done(self) -> bool:
+        return self.completed_episodes >= self.target_episodes
+
+    def mark_discarded(self) -> None:
+        self.discarded_attempts += 1
+
+    def mark_saved(self, *, early: bool) -> None:
+        self.completed_episodes += 1
+        if early:
+            self.early_finished_episodes += 1
+
+
+class EpisodeKeyboard:
+    """Non-blocking arrow-key input with terminal restoration and repeat suppression."""
+
+    _SEQUENCES = {"\x1b[D": KEY_LEFT, "\x1b[C": KEY_RIGHT}
+
+    def __init__(self, release_quiet_seconds: float = 0.25) -> None:
+        self.enabled = sys.stdin.isatty()
+        self.release_quiet_seconds = float(release_quiet_seconds)
+        self._fd: int | None = None
+        self._settings = None
+        self._buffer = ""
+        self._suppress_until_release = False
+        self._last_input_time = 0.0
+
+    def start(self) -> None:
+        if not self.enabled:
+            print(
+                "WARNING: stdin is not a TTY; arrow-key episode controls are disabled",
+                file=sys.stderr,
+            )
+            return
+        self._fd = sys.stdin.fileno()
+        self._settings = termios.tcgetattr(self._fd)
+        tty.setcbreak(self._fd)
+        self.drain()
+        print(
+            "Keyboard controls: LEFT=discard current episode, "
+            "RIGHT=finish recording/skip reset",
+            flush=True,
+        )
+
+    def drain(self) -> None:
+        if not self.enabled or self._fd is None:
+            return
+        while select.select([self._fd], [], [], 0.0)[0]:
+            os.read(self._fd, 64)
+        self._buffer = ""
+
+    @classmethod
+    def extract_event(cls, buffer: str) -> tuple[str | None, str]:
+        """Extract the first complete left/right escape sequence from a buffer."""
+        matches = [
+            (buffer.find(sequence), event, sequence)
+            for sequence, event in cls._SEQUENCES.items()
+            if sequence in buffer
+        ]
+        if matches:
+            position, event, sequence = min(matches, key=lambda item: item[0])
+            return event, buffer[position + len(sequence) :]
+        # Keep only a possible incomplete escape-sequence suffix.
+        keep = ""
+        for length in (2, 1):
+            suffix = buffer[-length:]
+            if any(sequence.startswith(suffix) for sequence in cls._SEQUENCES):
+                keep = suffix
+                break
+        return None, keep
+
+    def poll(self) -> str | None:
+        if not self.enabled or self._fd is None:
+            return None
+        now = time.monotonic()
+        received = False
+        while select.select([self._fd], [], [], 0.0)[0]:
+            chunk = os.read(self._fd, 64).decode(errors="ignore")
+            if not chunk:
+                break
+            received = True
+            self._last_input_time = now
+            if not self._suppress_until_release:
+                self._buffer += chunk
+
+        if self._suppress_until_release:
+            if not received and now - self._last_input_time >= self.release_quiet_seconds:
+                self._suppress_until_release = False
+                self._buffer = ""
+            return None
+
+        event, self._buffer = self.extract_event(self._buffer)
+        if event is not None:
+            self._suppress_until_release = True
+            self._last_input_time = now
+            self._buffer = ""
+        return event
+
+    def close(self) -> None:
+        if self._settings is not None and self._fd is not None:
+            try:
+                termios.tcsetattr(self._fd, termios.TCSADRAIN, self._settings)
+            except (termios.error, OSError) as exc:
+                # Never let a disappearing terminal prevent dataset.finalize().
+                print(f"WARNING: could not restore terminal settings: {exc}", file=sys.stderr)
+        self._settings = None
+        self._fd = None
+
+    def __enter__(self):
+        self.start()
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        self.close()
 
 
 def connect_arm(channel: str, firmware: str):
@@ -248,34 +385,25 @@ def select_camera_serials(
     return wrist_serial, third_serial, available
 
 
-class PiperForwardKinematics:
-    """Compute the leader flange pose from the native six-joint command."""
+class PiperCanonicalKinematics:
+    """One canonical Piper FK for both leader and follower joint states.
 
-    def __init__(self, urdf: Path, end_frame: str) -> None:
-        import pinocchio as pin
+    The MDH table and implementation come from the already-installed pyAgxArm
+    package used to communicate with both arms.  In particular, controller
+    flange feedback is deliberately not mixed with this model output.
+    """
 
-        self.pin = pin
-        if not urdf.is_file():
-            raise RuntimeError(f"Piper URDF not found: {urdf}")
-        self.model = pin.buildModelFromUrdf(str(urdf))
-        if self.model.nq != 6:
-            raise RuntimeError(
-                f"leader FK URDF must have 6 configuration joints, got {self.model.nq}"
-            )
-        self.data = self.model.createData()
-        self.frame_id = self.model.getFrameId(end_frame)
-        if self.frame_id >= len(self.model.frames):
-            raise RuntimeError(f"end frame {end_frame!r} not found in {urdf}")
+    def __init__(self) -> None:
+        self.mdh = get_mdh("piper")
 
     def pose(self, joints: np.ndarray) -> np.ndarray:
         q = np.asarray(joints, dtype=np.float64)
         if q.shape != (6,) or not np.all(np.isfinite(q)):
-            raise RuntimeError(f"invalid leader joints for FK: {q!r}")
-        self.pin.forwardKinematics(self.model, self.data, q)
-        self.pin.updateFramePlacement(self.model, self.data, self.frame_id)
-        transform = self.data.oMf[self.frame_id]
-        rpy = self.pin.rpy.matrixToRpy(transform.rotation)
-        return np.concatenate((transform.translation, rpy)).astype(np.float32)
+            raise RuntimeError(f"invalid Piper joints for canonical FK: {q!r}")
+        pose = np.asarray(fk_from_mdh(self.mdh, q.tolist()), dtype=np.float32)
+        if pose.shape != (6,) or not np.all(np.isfinite(pose)):
+            raise RuntimeError(f"canonical Piper FK returned an invalid pose: {pose!r}")
+        return pose
 
 
 def relative_eef_action(
@@ -293,6 +421,37 @@ def relative_eef_action(
     leader_rotation = Rotation.from_euler("xyz", leader_pose[3:])
     rotation_delta = (leader_rotation * follower_rotation.inv()).as_rotvec()
     return np.concatenate((position_delta, rotation_delta, [gripper])).astype(np.float32)
+
+
+def validate_canonical_eef_pair(
+    follower_joints: np.ndarray,
+    leader_joints: np.ndarray,
+    action: np.ndarray,
+) -> None:
+    """Catch frame/model mismatches without clipping valid teleoperation data."""
+    joint_diff = float(
+        np.max(
+            np.abs(
+                np.asarray(leader_joints, dtype=np.float64)
+                - np.asarray(follower_joints, dtype=np.float64)
+            )
+        )
+    )
+    translation = float(np.linalg.norm(np.asarray(action[:3], dtype=np.float64)))
+    rotation = float(np.linalg.norm(np.asarray(action[3:6], dtype=np.float64)))
+    if not np.all(np.isfinite(action)):
+        raise RuntimeError("canonical EEF action contains NaN or infinity")
+    if joint_diff <= EEF_SANITY_JOINT_DIFF_RAD and (
+        translation > EEF_SANITY_TRANSLATION_M
+        or rotation > EEF_SANITY_ROTATION_RAD
+    ):
+        raise RuntimeError(
+            "canonical EEF consistency check failed: "
+            f"max joint delta={joint_diff:.4f} rad, "
+            f"translation delta={translation:.4f} m, "
+            f"rotation delta={rotation:.4f} rad. "
+            "Recording stopped before saving inconsistent action data."
+        )
 
 
 def wait_message(getter, label: str, timeout: float = 3.0):
@@ -316,6 +475,7 @@ def dataset_features(width: int, height: int) -> dict:
     return {
         "observation.state": vector(7),
         "observation.eef_pose": vector(6),
+        "observation.eef_pose_sdk": vector(6),
         "observation.leader_state": vector(7),
         "observation.leader_eef_pose": vector(6),
         "action": vector(7),
@@ -367,6 +527,25 @@ def sleep_until(deadline: float, bridge: CanBridge) -> None:
         time.sleep(min(0.1, remaining))
 
 
+def wait_for_reset(
+    deadline: float, bridge: CanBridge, keyboard: EpisodeKeyboard
+) -> bool:
+    """Wait for reset time; return True when RIGHT skips the remaining wait."""
+    while True:
+        if bridge.error is not None:
+            raise RuntimeError(f"CAN bridge stopped: {bridge.error}")
+        event = keyboard.poll()
+        if event == KEY_RIGHT:
+            print("RIGHT pressed: reset finished early", flush=True)
+            return True
+        if event == KEY_LEFT:
+            print("LEFT is ignored during reset; press RIGHT to continue", flush=True)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.03, remaining))
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Automatic Piper dual-RGB collection in LeRobot v3 format"
@@ -392,8 +571,6 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--dataset-name", default="pick_and_place_the_black_block_")
     parser.add_argument("--task", default="Pick up and place the the_black_block_")
-    parser.add_argument("--urdf", type=Path, default=DEFAULT_URDF)
-    parser.add_argument("--end-frame", default="link6")
     parser.add_argument(
         "--video-codec", default="libsvtav1",
         help="FFmpeg/PyAV codec; libsvtav1 gives compact CPU AV1 video",
@@ -458,12 +635,14 @@ def read_follower_state(slave, slave_gripper) -> tuple[np.ndarray, np.ndarray, i
     eef_msg = wait_message(slave.get_flange_pose, "flange pose")
     gripper_msg = slave_gripper.get_gripper_status()
     joints = np.asarray(joint_msg.msg, dtype=np.float32)
-    eef = np.asarray(eef_msg.msg, dtype=np.float32)
+    eef_sdk = np.asarray(eef_msg.msg, dtype=np.float32)
     gripper = 0.0 if gripper_msg is None else float(gripper_msg.msg.value)
     qpos = np.concatenate((joints, [gripper])).astype(np.float32)
-    if qpos.shape != (7,) or eef.shape != (6,):
-        raise RuntimeError(f"unexpected follower feedback: qpos={qpos.shape}, eef={eef.shape}")
-    return qpos, eef, time.time_ns()
+    if qpos.shape != (7,) or eef_sdk.shape != (6,):
+        raise RuntimeError(
+            f"unexpected follower feedback: qpos={qpos.shape}, eef={eef_sdk.shape}"
+        )
+    return qpos, eef_sdk, time.time_ns()
 
 
 def main() -> int:
@@ -476,7 +655,8 @@ def main() -> int:
     bridge: CanBridge | None = None
     dataset: LeRobotDataset | None = None
     dataset_root: Path | None = None
-    completed_episodes = 0
+    keyboard: EpisodeKeyboard | None = None
+    progress = CollectionProgress(args.num_episodes)
     interrupted = False
 
     try:
@@ -504,7 +684,11 @@ def main() -> int:
         for name, camera in cameras.items():
             print(f"{name} RGB camera ready: serial={camera.serial}")
 
-        fk = PiperForwardKinematics(args.urdf.expanduser().resolve(), args.end_frame)
+        canonical_fk = PiperCanonicalKinematics()
+        print(
+            "EEF convention: the current Piper MDH FK from pyAgxArm is applied to both "
+            "leader and follower joints; raw SDK flange pose is diagnostics only"
+        )
         action_state = MasterAction()
         bridge = CanBridge(args.master_can, args.slave_can, action_state)
         bridge.start()
@@ -556,7 +740,7 @@ def main() -> int:
         )
 
         session_metadata = {
-            "format": "lerobot_v3_piper_master_slave_v1",
+            "format": "lerobot_v3_piper_master_slave_v2",
             "created_at": started_at.isoformat(),
             "repo_id": repo_id,
             "master_can": args.master_can,
@@ -577,14 +761,34 @@ def main() -> int:
                 "encoder_threads": args.encoder_threads,
             },
             "action_semantics": (
-                "world-frame follower-to-leader delta xyz; relative orientation "
+                "canonical official-MDH world-frame follower-to-leader delta xyz; "
+                "relative orientation "
                 "rotation vector R_leader*inverse(R_follower); leader gripper width metres"
             ),
             "action_joint_absolute_semantics": (
                 "leader native joints radians plus gripper width metres"
             ),
-            "observation_semantics": "follower feedback",
-            "leader_observation_semantics": "leader native command and URDF FK",
+            "observation_semantics": (
+                "follower joint/gripper feedback; observation.eef_pose uses the "
+                "pyAgxArm Piper MDH FK matching current official DH parameters; "
+                "observation.eef_pose_sdk is raw controller flange feedback for "
+                "diagnostics only"
+            ),
+            "leader_observation_semantics": (
+                "leader native joint/gripper command and the same pyAgxArm "
+                "Piper MDH FK"
+            ),
+            "eef_kinematics": {
+                "implementation": "pyAgxArm.utiles.mdh_kinematics",
+                "preset": "piper",
+                "canonical_inputs": ["follower joints", "leader joints"],
+                "controller_flange_used_for_action": False,
+            },
+            "eef_consistency_guard": {
+                "joint_difference_rad": EEF_SANITY_JOINT_DIFF_RAD,
+                "max_translation_m": EEF_SANITY_TRANSLATION_M,
+                "max_rotation_rad": EEF_SANITY_ROTATION_RAD,
+            },
         }
         sidecar = dataset_root / "meta" / "piper_capture.json"
         sidecar.parent.mkdir(parents=True, exist_ok=True)
@@ -605,35 +809,67 @@ def main() -> int:
             f"Automatic cycle: {args.num_episodes} episodes, "
             f"{frames_per_episode} frames each, {args.reset_seconds:g}s reset"
         )
+        keyboard = EpisodeKeyboard()
+        keyboard.start()
 
-        for episode_index in range(args.num_episodes):
-            human_index = episode_index + 1
+        while not progress.done:
+            human_index = progress.human_episode_number
             speak(
                 f"Start recording episode {human_index}",
                 not args.no_voice,
             )
             episode_start = time.monotonic()
+            recorded_frames = 0
+            discard_current = False
+            finish_early = False
 
             for frame_index in range(frames_per_episode):
                 target_time = episode_start + frame_index / args.fps
                 sleep_until(target_time, bridge)
+                event = keyboard.poll()
+                if event == KEY_LEFT:
+                    discard_current = True
+                    print(
+                        f"LEFT pressed: discard recording attempt for episode "
+                        f"{human_index}",
+                        flush=True,
+                    )
+                    break
+                if event == KEY_RIGHT:
+                    if recorded_frames == 0:
+                        print(
+                            "RIGHT ignored: record at least one frame before finishing",
+                            flush=True,
+                        )
+                    else:
+                        finish_early = True
+                        print(
+                            f"RIGHT pressed: finish episode {human_index} early",
+                            flush=True,
+                        )
+                        break
                 wrist_rgb, _, wrist_timestamp_ns = cameras["wrist"].get()
                 third_rgb, _, third_timestamp_ns = cameras["third"].get()
                 leader_state, action_timestamp_ns = action_state.snapshot()
                 if leader_state is None:
                     raise RuntimeError("leader command became unavailable")
 
-                follower_state, follower_eef, state_timestamp_ns = read_follower_state(
-                    slave, slave_gripper
+                follower_state, follower_eef_sdk, state_timestamp_ns = (
+                    read_follower_state(slave, slave_gripper)
                 )
-                leader_eef = fk.pose(leader_state[:6])
+                follower_eef = canonical_fk.pose(follower_state[:6])
+                leader_eef = canonical_fk.pose(leader_state[:6])
                 action = relative_eef_action(
                     follower_eef, leader_eef, float(leader_state[6])
+                )
+                validate_canonical_eef_pair(
+                    follower_state[:6], leader_state[:6], action
                 )
                 dataset.add_frame(
                     {
                         "observation.state": follower_state,
                         "observation.eef_pose": follower_eef,
+                        "observation.eef_pose_sdk": follower_eef_sdk,
                         "observation.leader_state": leader_state.astype(np.float32),
                         "observation.leader_eef_pose": leader_eef,
                         "action": action,
@@ -655,20 +891,44 @@ def main() -> int:
                         "task": args.task,
                     }
                 )
+                recorded_frames += 1
 
-            reset_deadline = time.monotonic() + args.reset_seconds
-            speak(
-                f"End recording episode {human_index}. Now reset environment",
-                not args.no_voice,
+            if discard_current:
+                dataset.clear_episode_buffer(delete_images=True)
+                progress.mark_discarded()
+                speak(
+                    f"Discard episode {human_index}. Now reset environment",
+                    not args.no_voice,
+                )
+                if args.reset_seconds > 0:
+                    reset_deadline = time.monotonic() + args.reset_seconds
+                    if wait_for_reset(reset_deadline, bridge, keyboard):
+                        progress.skipped_resets += 1
+                # Discarding does not advance completed_episodes, so the next
+                # recording attempt keeps exactly the same spoken number.
+                continue
+
+            final_episode = human_index == args.num_episodes
+            end_message = (
+                f"End recording episode {human_index}. Collection complete"
+                if final_episode
+                else f"End recording episode {human_index}. Now reset environment"
             )
+            speak(end_message, not args.no_voice)
             dataset.save_episode()
-            completed_episodes += 1
+            progress.mark_saved(early=finish_early)
             print(
                 f"Episode {human_index}/{args.num_episodes} saved "
-                f"({frames_per_episode} frames)"
+                f"({recorded_frames} frames)"
             )
-            if human_index < args.num_episodes:
-                sleep_until(reset_deadline, bridge)
+            # Saving the requested final episode ends the program immediately;
+            # RIGHT during that episode therefore behaves as save-and-exit.
+            if progress.done:
+                break
+            if args.reset_seconds > 0:
+                reset_deadline = time.monotonic() + args.reset_seconds
+                if wait_for_reset(reset_deadline, bridge, keyboard):
+                    progress.skipped_resets += 1
 
     except KeyboardInterrupt:
         interrupted = True
@@ -682,19 +942,29 @@ def main() -> int:
             dataset.clear_episode_buffer(delete_images=True)
         raise
     finally:
+        if keyboard is not None:
+            keyboard.close()
         if dataset is not None:
             dataset.finalize()
             if dataset_root is not None:
                 sidecar = dataset_root / "meta" / "piper_capture.json"
                 if sidecar.exists():
                     metadata = json.loads(sidecar.read_text(encoding="utf-8"))
-                    metadata["completed_episodes"] = completed_episodes
+                    metadata["completed_episodes"] = progress.completed_episodes
+                    metadata["discarded_attempts"] = progress.discarded_attempts
+                    metadata["early_finished_episodes"] = (
+                        progress.early_finished_episodes
+                    )
+                    metadata["skipped_resets"] = progress.skipped_resets
                     metadata["interrupted"] = interrupted
                     metadata["finished_at"] = datetime.now().isoformat()
                     sidecar.write_text(
                         json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8"
                     )
-                print(f"Finalized {completed_episodes} episodes at {dataset_root}")
+                print(
+                    f"Finalized {progress.completed_episodes} episodes at "
+                    f"{dataset_root}; discarded attempts={progress.discarded_attempts}"
+                )
         if bridge is not None:
             bridge.stop()
         for camera in cameras.values():
