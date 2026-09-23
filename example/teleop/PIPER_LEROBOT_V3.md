@@ -104,6 +104,46 @@ HF_HOME=/tmp/hf_piper_lerobot_v3_test \
 python example/teleop/test_piper_lerobot_v3.py
 ```
 
+## 手动裁剪每条 episode 的头尾
+
+第一步只做标注，不修改原数据。窗口同时显示腕部和第三视角相机，并自动把进度
+保存到源 session 的 `meta/valid_ranges.json`：
+
+```bash
+python tools/annotate_lerobot_v3_valid_range.py \
+  save/pick_and_place_the_black_block_lerobot_v3/SESSION_NAME
+```
+
+操作方法：
+
+- 滑条或 `←/→`：定位，`J/L`：前后 10 帧，`U/O`：前后 100 帧。
+- `Space`：播放/暂停。
+- `[`：把当前帧设为保留的第一帧。
+- `]`：把当前帧设为保留的最后一帧；JSON 中保存的 end 是下一帧索引。
+- `S`：保存当前范围；`N`：保存并进入下一条；`P`：上一条；`R`：重置。
+- 可以随时退出，之后用同一命令继续；程序会自动跳到第一条未标注 episode，
+  也可用 `--episode N` 指定起点。
+
+第二步先检查所有条目是否完成、统计会删除多少帧：
+
+```bash
+python tools/trim_lerobot_v3_by_valid_range.py \
+  save/pick_and_place_the_black_block_lerobot_v3/SESSION_NAME \
+  --dry-run
+```
+
+`--dry-run` 会扫描全部 episode。默认有效范围少于 10 帧，或者 JSON 中的
+`valid_length`、`discard_head_frames`、`discard_tail_frames` 与 `[start, end)`
+不一致时，会一次列出所有异常并返回非零状态，不会跳过异常条目。
+
+确认后去掉 `--dry-run`，脚本会在源 session 同级生成 `SESSION_NAME_trimmed`。
+源目录不修改；新数据重新连续编号，并同步裁剪数值字段和两路 RGB。输出视频仍为
+AV1/yuv420p/GOP 2，默认使用 CRF 18，以降低从已有 AV1 解码后再次编码带来的画质损失。
+转换中断时，完整 episode 会保留在 `SESSION_NAME_trimmed.partial`；修复报错后重新运行
+完全相同的命令，会从最后一个已提交 episode 继续。程序不会跳过导致报错的 episode。
+episode metadata 每条都会落盘，避免错误积累到 10 条之后才暴露。只有显式传入
+`--overwrite` 时才会删除现有输出并从头重建。
+
 ## Rerun 可视化
 
 新数据是 LeRobot v3 目录，不再把每条 episode 保存成 HDF5。先列出数据集中的 episode：
